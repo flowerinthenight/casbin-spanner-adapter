@@ -24,11 +24,15 @@ func main() {
 		spanneradapter.WithSkipDatabaseCreation(true),
 		spanneradapter.WithSkipTableCreation(false),
 	)
-
 	if err != nil {
 		log.Println(err)
 		return
 	}
+	defer func() {
+		if err := a.Close(); err != nil {
+			log.Println("Close:", err)
+		}
+	}()
 
 	e, err := casbin.NewEnforcer("rbac_model.conf", a)
 	if err != nil {
@@ -36,7 +40,6 @@ func main() {
 		return
 	}
 
-	// Load the policy from DB.
 	ok, err := e.AddPolicy("alice", "data1", "write")
 	log.Println("AddPolicy:", ok, err)
 	ok, err = e.AddPolicy("bob", "data2", "read")
@@ -52,7 +55,11 @@ func main() {
 	ok, err = e.RemoveFilteredPolicy(0, "todelf")
 	log.Println("RemoveFilteredPolicy:", ok, err)
 
-	e.LoadPolicy()
+	// Load the policy from DB.
+	if err := e.LoadPolicy(); err != nil {
+		log.Println("LoadPolicy:", err)
+		return
+	}
 
 	// Check the permission.
 	ok, err = e.Enforce("alice", "data1", "write")

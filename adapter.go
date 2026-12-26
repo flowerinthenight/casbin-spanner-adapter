@@ -11,10 +11,15 @@ import (
 
 	"cloud.google.com/go/spanner"
 	dbv1 "cloud.google.com/go/spanner/admin/database/apiv1"
+	"cloud.google.com/go/spanner/admin/database/apiv1/databasepb"
 	"github.com/casbin/casbin/v2/model"
 	"github.com/casbin/casbin/v2/persist"
 	"google.golang.org/api/iterator"
-	adminpb "google.golang.org/genproto/googleapis/spanner/admin/database/v1"
+)
+
+var (
+	_            persist.Adapter = (*Adapter)(nil)
+	dbNameRegexp                 = regexp.MustCompile("^(projects/[^/]+/instances/[^/]+)/databases/([^/]+)$")
 )
 
 type Option interface {
@@ -71,11 +76,10 @@ type Adapter struct {
 	table           string
 	skipDbCreate    bool
 	skipTableCreate bool
-	filtered        bool
 	admin           *dbv1.DatabaseAdminClient
 	client          *spanner.Client
-	internalAdmin   bool // in finalizer, close 'admin' only when internal
-	internalClient  bool // in finalizer, close 'client' only when internal
+	internalAdmin   bool // close 'admin' only when internal
+	internalClient  bool // close 'client' only when internal
 	logger          *log.Logger
 }
 
@@ -87,8 +91,8 @@ func NewAdapter(db string, opts ...Option) (*Adapter, error) {
 		return nil, fmt.Errorf("database cannot be empty")
 	}
 
-	matches := regexp.MustCompile("^(.*)/databases/(.*)$").FindStringSubmatch(db)
-	if matches == nil || len(matches) != 3 {
+	matches := dbNameRegexp.FindStringSubmatch(db)
+	if len(matches) != 3 {
 		return nil, fmt.Errorf("invalid database format: %v", db)
 	}
 
@@ -120,6 +124,7 @@ func NewAdapter(db string, opts ...Option) (*Adapter, error) {
 		a.internalClient = true
 		a.client, err = spanner.NewClient(ctx, a.database)
 		if err != nil {
+			_ = a.Close()
 			return nil, err
 		}
 	}
@@ -129,15 +134,12 @@ func NewAdapter(db string, opts ...Option) (*Adapter, error) {
 			return nil
 		}
 
-		_, err := a.admin.GetDatabase(ctx, &adminpb.GetDatabaseRequest{Name: a.database})
+		_, err := a.admin.GetDatabase(ctx, &databasepb.GetDatabaseRequest{Name: a.database})
 		if err != nil {
-			var q strings.Builder
-			fmt.Fprintf(&q, "CREATE DATABASE %s", matches[2])
-			op, err := a.admin.CreateDatabase(ctx, &adminpb.CreateDatabaseRequest{
+			op, err := a.admin.CreateDatabase(ctx, &databasepb.CreateDatabaseRequest{
 				Parent:          matches[1],
-				CreateStatement: q.String(),
+				CreateStatement: fmt.Sprintf("CREATE DATABASE `%s`", matches[2]),
 			})
-
 			if err != nil {
 				return err
 			}
@@ -149,10 +151,11 @@ func NewAdapter(db string, opts ...Option) (*Adapter, error) {
 
 		return nil
 	}(); err != nil {
+		_ = a.Close()
 		return nil, err
 	}
 
-	tableExists := func() bool {
+	tableExists := func() (bool, error) {
 		var q strings.Builder
 		fmt.Fprintf(&q, "select t.table_name ")
 		fmt.Fprintf(&q, "from information_schema.tables as t ")
@@ -162,7 +165,7 @@ func NewAdapter(db string, opts ...Option) (*Adapter, error) {
 
 		stmt := spanner.Statement{
 			SQL:    q.String(),
-			Params: map[string]interface{}{"name": a.table},
+			Params: map[string]any{"name": a.table},
 		}
 
 		var found bool
@@ -175,15 +178,12 @@ func NewAdapter(db string, opts ...Option) (*Adapter, error) {
 			}
 
 			if err != nil {
-				a.logger.Println(err)
-				break
+				return false, err
 			}
 
 			var tbl string
-			err = row.Columns(&tbl)
-			if err != nil {
-				a.logger.Println(err)
-				break
+			if err := row.Columns(&tbl); err != nil {
+				return false, err
 			}
 
 			if tbl == a.table {
@@ -191,54 +191,71 @@ func NewAdapter(db string, opts ...Option) (*Adapter, error) {
 			}
 		}
 
-		return found
+		return found, nil
 	}
 
 	if err = func() error { // create table if needed
-		if a.skipTableCreate || tableExists() {
+		if a.skipTableCreate {
 			return nil
 		}
 
-		op, err := a.admin.UpdateDatabaseDdl(ctx, &adminpb.UpdateDatabaseDdlRequest{
-			Database:   a.database,
-			Statements: []string{a.createTableSql()},
-		})
-
+		exists, err := tableExists()
 		if err != nil {
 			return err
 		}
 
-		if err := op.Wait(ctx); err != nil {
+		if exists {
+			return nil
+		}
+
+		op, err := a.admin.UpdateDatabaseDdl(ctx, &databasepb.UpdateDatabaseDdlRequest{
+			Database:   a.database,
+			Statements: []string{a.createTableSql()},
+		})
+		if err != nil {
 			return err
 		}
 
-		return nil
+		return op.Wait(ctx)
 	}(); err != nil {
+		_ = a.Close()
 		return nil, err
 	}
 
 	// Call this destructor when adapter is released.
 	runtime.SetFinalizer(a, func(adapter *Adapter) {
-		if adapter.client != nil && adapter.internalClient {
-			adapter.client.Close()
-		}
-
-		if adapter.admin != nil && adapter.internalAdmin {
-			adapter.admin.Close()
-		}
+		_ = adapter.Close()
 	})
 
 	return a, nil
 }
 
+// Close releases any internally created Spanner clients. It is safe to call Close multiple times.
+// Caller-provided clients supplied via WithSpannerClient or WithDatabaseAdminClient are not closed.
+func (a *Adapter) Close() error {
+	runtime.SetFinalizer(a, nil)
+
+	if a.client != nil && a.internalClient {
+		a.client.Close()
+		a.client = nil
+	}
+
+	if a.admin != nil && a.internalAdmin {
+		err := a.admin.Close()
+		a.admin = nil
+		return err
+	}
+
+	return nil
+}
+
 // LoadPolicy loads policy from database. Implements casbin Adapter interface.
 func (a *Adapter) LoadPolicy(cmodel model.Model) error {
-	casbinRules := []CasbinRule{}
-	var q strings.Builder
-	fmt.Fprintf(&q, "select ptype, v0, v1, v2, v3, v4, v5 from %s", a.table)
-	ctx := context.Background()
-	stmt := spanner.Statement{SQL: q.String()}
-	iter := a.client.Single().Query(ctx, stmt)
+	var casbinRules []CasbinRule
+	stmt := spanner.Statement{
+		SQL: fmt.Sprintf("select ptype, v0, v1, v2, v3, v4, v5 from %s", a.table),
+	}
+	iter := a.client.Single().Query(context.Background(), stmt)
 	defer iter.Stop()
 	for {
 		row, err := iter.Next()
@@ -247,22 +264,21 @@ func (a *Adapter) LoadPolicy(cmodel model.Model) error {
 		}
 
 		if err != nil {
-			a.logger.Println(err)
-			break
+			return err
 		}
 
 		var v CasbinRule
-		err = row.ToStruct(&v)
-		if err != nil {
-			a.logger.Println(err)
-			break
+		if err := row.ToStruct(&v); err != nil {
+			return err
 		}
 
 		casbinRules = append(casbinRules, v)
 	}
 
 	for _, cr := range casbinRules {
-		persist.LoadPolicyLine(cr.ToString(), cmodel)
+		if err := persist.LoadPolicyLine(cr.ToString(), cmodel); err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -270,82 +286,49 @@ func (a *Adapter) LoadPolicy(cmodel model.Model) error {
 
 // SavePolicy saves policy to database. Implements casbin Adapter interface.
 func (a *Adapter) SavePolicy(cmodel model.Model) error {
-	err := a.recreateTable()
-	if err != nil {
+	if err := a.recreateTable(); err != nil {
 		return err
 	}
 
-	casbinRules := []CasbinRule{}
+	var casbinRules []CasbinRule
 	for ptype, ast := range cmodel["p"] {
 		for _, rule := range ast.Policy {
-			casbinRule := a.genPolicyLine(ptype, rule)
-			casbinRules = append(casbinRules, casbinRule)
+			casbinRules = append(casbinRules, a.genPolicyLine(ptype, rule))
 		}
 	}
 
 	for ptype, ast := range cmodel["g"] {
 		for _, rule := range ast.Policy {
-			casbinRule := a.genPolicyLine(ptype, rule)
-			casbinRules = append(casbinRules, casbinRule)
+			casbinRules = append(casbinRules, a.genPolicyLine(ptype, rule))
 		}
-	}
-
-	type mut_t struct {
-		limit int
-		mut   *spanner.Mutation
 	}
 
 	ctx := context.Background()
-	done := make(chan error, 1)
-	ch := make(chan *mut_t)
+	cols := []string{"ptype", "v0", "v1", "v2", "v3", "v4", "v5"}
+	limit := (20000 / len(cols)) - 3
+	muts := make([]*spanner.Mutation, 0, min(len(casbinRules), limit))
 
-	// Start loading to Spanner. Let's do batch write in case data
-	// is way more than Spanner's mutation limits.
-	go func() {
-		muts := []*spanner.Mutation{}
-		var cnt int
-		for {
-			m := <-ch
-			cnt++
-			if m == nil {
-				var err error
-				if cnt > 0 {
-					_, err = a.client.Apply(ctx, muts)
-				}
-
-				done <- err
-				return
+	// Write in batches to stay within Spanner's per-commit mutation limits.
+	for _, cr := range casbinRules {
+		muts = append(muts, spanner.InsertOrUpdate(a.table, cols, []any{
+			cr.PType, cr.V0, cr.V1, cr.V2, cr.V3, cr.V4, cr.V5,
+		}))
+		if len(muts) >= limit {
+			if _, err := a.client.Apply(ctx, muts); err != nil {
+				return err
 			}
 
-			muts = append(muts, m.mut)
-			if cnt >= m.limit {
-				_, err := a.client.Apply(ctx, muts)
-				if err != nil {
-					done <- err
-					return
-				}
-
-				muts = []*spanner.Mutation{}
-				cnt = 0
-			}
+			muts = muts[:0]
 		}
-	}()
+	}
 
-	func() {
-		defer func() { ch <- nil }() // terminate receiver
-		cols := []string{"ptype", "v0", "v1", "v2", "v3", "v4", "v5"}
-		limit := (20000 / len(cols)) - 3
-		for _, cr := range casbinRules {
-			ch <- &mut_t{
-				limit: limit,
-				mut: spanner.InsertOrUpdate(a.table, cols, []interface{}{
-					cr.PType, cr.V0, cr.V1, cr.V2, cr.V3, cr.V4, cr.V5,
-				}),
-			}
+	if len(muts) > 0 {
+		if _, err := a.client.Apply(ctx, muts); err != nil {
+			return err
 		}
-	}()
+	}
 
-	return <-done
+	return nil
 }
 
 // AddPolicy adds a policy rule to the storage. Part of the auto-save feature.
@@ -360,7 +343,7 @@ func (a *Adapter) AddPolicy(sec string, ptype string, rule []string) error {
 
 			stmt := spanner.Statement{
 				SQL: q.String(),
-				Params: map[string]interface{}{
+				Params: map[string]any{
 					"ptype": casbinRule.PType,
 					"v0":    casbinRule.V0,
 					"v1":    casbinRule.V1,
@@ -390,61 +373,40 @@ func (a *Adapter) RemovePolicy(sec string, ptype string, rule []string) error {
 	_, err := a.client.ReadWriteTransaction(context.Background(),
 		func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 			var q strings.Builder
-			stmt := spanner.Statement{
-				SQL:    q.String(),
-				Params: map[string]interface{}{},
-			}
+			params := make(map[string]any)
 			fmt.Fprintf(&q, "delete from %s ", a.table)
 			if casbinRule.PType.Valid {
 				fmt.Fprintf(&q, "where ptype = @ptype ")
-				stmt.Params["ptype"] = casbinRule.PType
+				params["ptype"] = casbinRule.PType
 			} else {
 				fmt.Fprintf(&q, "where ptype is null ")
 			}
 
-			if casbinRule.V0.Valid {
-				fmt.Fprintf(&q, "and v0 = @v0 ")
-				stmt.Params["v0"] = casbinRule.V0
-			} else {
-				fmt.Fprintf(&q, "and v0 is null ")
+			cols := []struct {
+				name string
+				val  spanner.NullString
+			}{
+				{name: "v0", val: casbinRule.V0},
+				{name: "v1", val: casbinRule.V1},
+				{name: "v2", val: casbinRule.V2},
+				{name: "v3", val: casbinRule.V3},
+				{name: "v4", val: casbinRule.V4},
+				{name: "v5", val: casbinRule.V5},
 			}
 
-			if casbinRule.V1.Valid {
-				fmt.Fprintf(&q, "and v1 = @v1 ")
-				stmt.Params["v1"] = casbinRule.V1
-			} else {
-				fmt.Fprintf(&q, "and v1 is null ")
+			for _, col := range cols {
+				if col.val.Valid {
+					fmt.Fprintf(&q, "and %s = @%s ", col.name, col.name)
+					params[col.name] = col.val
+				} else {
+					fmt.Fprintf(&q, "and (%s is null or %s = '') ", col.name, col.name)
+				}
 			}
 
-			if casbinRule.V2.Valid {
-				fmt.Fprintf(&q, "and v2 = @v2 ")
-				stmt.Params["v2"] = casbinRule.V2
-			} else {
-				fmt.Fprintf(&q, "and v2 is null ")
+			stmt := spanner.Statement{
+				SQL:    q.String(),
+				Params: params,
 			}
-
-			if casbinRule.V3.Valid {
-				fmt.Fprintf(&q, "and v3 = @v3 ")
-				stmt.Params["v3"] = casbinRule.V3
-			} else {
-				fmt.Fprintf(&q, "and v3 is null ")
-			}
-
-			if casbinRule.V4.Valid {
-				fmt.Fprintf(&q, "and v4 = @v4 ")
-				stmt.Params["v4"] = casbinRule.V4
-			} else {
-				fmt.Fprintf(&q, "and (v4 is null or v4 = '') ")
-			}
-
-			if casbinRule.V5.Valid {
-				fmt.Fprintf(&q, "and v5 = @v5 ")
-				stmt.Params["v5"] = casbinRule.V5
-			} else {
-				fmt.Fprintf(&q, "and (v5 is null or v5 = '') ")
-			}
-
-			stmt.SQL = q.String()
 			a.logger.Printf("Delete statement: %v", stmt.SQL)
 			r, err := txn.Update(ctx, stmt)
 			a.logger.Printf("Deleted %v rows", r)
@@ -463,60 +425,30 @@ func (a *Adapter) RemovePolicy(sec string, ptype string, rule []string) error {
 // RemoveFilteredPolicy removes policy rules that match the filter from the storage.
 // Part of the auto-save feature.
 func (a *Adapter) RemoveFilteredPolicy(sec string, ptype string, fieldIndex int, fieldValues ...string) error {
-	selector := make(map[string]interface{})
-	if fieldIndex <= 0 && 0 < fieldIndex+len(fieldValues) {
-		if fieldValues[0-fieldIndex] != "" {
-			selector["v0"] = fieldValues[0-fieldIndex]
-		}
-	}
+	var q strings.Builder
+	fmt.Fprintf(&q, "delete from %s where ptype = @ptype", a.table)
+	params := map[string]any{"ptype": ptype}
 
-	if fieldIndex <= 1 && 1 < fieldIndex+len(fieldValues) {
-		if fieldValues[1-fieldIndex] != "" {
-			selector["v1"] = fieldValues[1-fieldIndex]
+	for i := range 6 {
+		if fieldIndex <= i && i < fieldIndex+len(fieldValues) {
+			if val := fieldValues[i-fieldIndex]; val != "" {
+				col := fmt.Sprintf("v%d", i)
+				fmt.Fprintf(&q, " and %s = @%s", col, col)
+				params[col] = val
+			}
 		}
-	}
-
-	if fieldIndex <= 2 && 2 < fieldIndex+len(fieldValues) {
-		if fieldValues[2-fieldIndex] != "" {
-			selector["v2"] = fieldValues[2-fieldIndex]
-		}
-	}
-
-	if fieldIndex <= 3 && 3 < fieldIndex+len(fieldValues) {
-		if fieldValues[3-fieldIndex] != "" {
-			selector["v3"] = fieldValues[3-fieldIndex]
-		}
-	}
-
-	if fieldIndex <= 4 && 4 < fieldIndex+len(fieldValues) {
-		if fieldValues[4-fieldIndex] != "" {
-			selector["v4"] = fieldValues[4-fieldIndex]
-		}
-	}
-
-	if fieldIndex <= 5 && 5 < fieldIndex+len(fieldValues) {
-		if fieldValues[5-fieldIndex] != "" {
-			selector["v5"] = fieldValues[5-fieldIndex]
-		}
-	}
-
-	sql := `delete from ` + a.table + ` where ptype = @ptype`
-	params := map[string]interface{}{"ptype": ptype}
-	for k, v := range selector {
-		sql = sql + fmt.Sprintf(" and %s = @%s", k, k)
-		params[k] = v
 	}
 
 	_, err := a.client.ReadWriteTransaction(context.Background(),
 		func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
-			_, err := txn.Update(ctx, spanner.Statement{SQL: sql, Params: params})
+			_, err := txn.Update(ctx, spanner.Statement{SQL: q.String(), Params: params})
 			return err
 		},
 	)
 	if err != nil {
 		a.logger.Printf("Failed to remove filtered policy: %v", err)
 	} else {
-		a.logger.Printf("Successfully removed filtered policy: %v", selector)
+		a.logger.Printf("Successfully removed filtered policy: %v", params)
 	}
 
 	return err
@@ -524,23 +456,18 @@ func (a *Adapter) RemoveFilteredPolicy(sec string, ptype string, fieldIndex int,
 
 func (a *Adapter) recreateTable() error {
 	ctx := context.Background()
-	op, err := a.admin.UpdateDatabaseDdl(ctx, &adminpb.UpdateDatabaseDdlRequest{
+	op, err := a.admin.UpdateDatabaseDdl(ctx, &databasepb.UpdateDatabaseDdlRequest{
 		Database: a.database,
 		Statements: []string{
 			fmt.Sprintf("DROP TABLE %s", a.table),
 			a.createTableSql(),
 		},
 	})
-
 	if err != nil {
 		return err
 	}
 
-	if err := op.Wait(ctx); err != nil {
-		return err
-	}
-
-	return nil
+	return op.Wait(ctx)
 }
 
 func (a *Adapter) createTableSql() string {
@@ -584,7 +511,10 @@ func (a *Adapter) genPolicyLine(ptype string, rule []string) CasbinRule {
 		line.V5 = spanner.NullString{StringVal: rule[5], Valid: true}
 	}
 
-	a.logger.Printf("Generated policy line: %v", line.ToString())
+	if a.logger != nil {
+		a.logger.Printf("Generated policy line: %v", line.ToString())
+	}
+
 	return line
 }
 
@@ -603,34 +533,11 @@ func (c CasbinRule) ToString() string {
 	sep := ", "
 
 	sb.WriteString(c.PType.StringVal)
-	if len(c.V0.StringVal) > 0 {
-		sb.WriteString(sep)
-		sb.WriteString(c.V0.StringVal)
-	}
-
-	if len(c.V1.StringVal) > 0 {
-		sb.WriteString(sep)
-		sb.WriteString(c.V1.StringVal)
-	}
-
-	if len(c.V2.StringVal) > 0 {
-		sb.WriteString(sep)
-		sb.WriteString(c.V2.StringVal)
-	}
-
-	if len(c.V3.StringVal) > 0 {
-		sb.WriteString(sep)
-		sb.WriteString(c.V3.StringVal)
-	}
-
-	if len(c.V4.StringVal) > 0 {
-		sb.WriteString(sep)
-		sb.WriteString(c.V4.StringVal)
-	}
-
-	if len(c.V5.StringVal) > 0 {
-		sb.WriteString(sep)
-		sb.WriteString(c.V5.StringVal)
+	for _, v := range []spanner.NullString{c.V0, c.V1, c.V2, c.V3, c.V4, c.V5} {
+		if v.Valid && len(v.StringVal) > 0 {
+			sb.WriteString(sep)
+			sb.WriteString(v.StringVal)
+		}
 	}
 
 	return sb.String()
