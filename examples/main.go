@@ -5,8 +5,8 @@ import (
 	"log"
 	"time"
 
-	"github.com/casbin/casbin/v2"
-	spanneradapter "github.com/flowerinthenight/casbin-spanner-adapter/v2"
+	"github.com/casbin/casbin/v3"
+	spanneradapter "github.com/flowerinthenight/casbin-spanner-adapter/v3"
 )
 
 var (

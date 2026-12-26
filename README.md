@@ -5,7 +5,7 @@ This library implements a [Casbin](https://casbin.org/) [adapter](https://casbin
 To install:
 
 ```sh
-$ go get github.com/flowerinthenight/casbin-spanner-adapter/v2
+$ go get github.com/flowerinthenight/casbin-spanner-adapter/v3
 ```
 
 Example usage:
@@ -14,8 +14,8 @@ Example usage:
 package main
 
 import (
-    "github.com/casbin/casbin/v2"
-    spanneradapter "github.com/flowerinthenight/casbin-spanner-adapter/v2"
+    "github.com/casbin/casbin/v3"
+    spanneradapter "github.com/flowerinthenight/casbin-spanner-adapter/v3"
 )
 
 func main() {

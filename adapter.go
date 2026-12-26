@@ -12,8 +12,8 @@ import (
 	"cloud.google.com/go/spanner"
 	dbv1 "cloud.google.com/go/spanner/admin/database/apiv1"
 	"cloud.google.com/go/spanner/admin/database/apiv1/databasepb"
-	"github.com/casbin/casbin/v2/model"
-	"github.com/casbin/casbin/v2/persist"
+	"github.com/casbin/casbin/v3/model"
+	"github.com/casbin/casbin/v3/persist"
 	"google.golang.org/api/iterator"
 )
 

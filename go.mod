@@ -1,10 +1,10 @@
-module github.com/flowerinthenight/casbin-spanner-adapter/v2
+module github.com/flowerinthenight/casbin-spanner-adapter/v3
 
 go 1.26.0
 
 require (
 	cloud.google.com/go/spanner v1.96.2
-	github.com/casbin/casbin/v2 v2.135.0
+	github.com/casbin/casbin/v3 v3.12.0
 	google.golang.org/api v0.319.0
 	google.golang.org/grpc v1.86.0
 )
@@ -21,7 +21,7 @@ require (
 	github.com/GoogleCloudPlatform/grpc-gcp-go/grpcgcp v1.6.0 // indirect
 	github.com/GoogleCloudPlatform/opentelemetry-operations-go/detectors/gcp v1.38.0 // indirect
 	github.com/bmatcuk/doublestar/v4 v4.6.1 // indirect
-	github.com/casbin/govaluate v1.3.0 // indirect
+	github.com/casbin/govaluate v1.10.1-0.20261119145852-7973ae37dc38 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/cncf/xds/go v0.0.0-20260202195803-dba9d589def2 // indirect
 	github.com/envoyproxy/go-control-plane/envoy v1.40.1-0.20261014170222-9c4befd3c419 // indirect
