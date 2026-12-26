@@ -1,4 +1,4 @@
-module github.com/flowerinthenight/casbin-spanner-adapter
+module github.com/flowerinthenight/casbin-spanner-adapter/v2
 
 go 1.26.0
 

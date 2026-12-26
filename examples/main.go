@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/casbin/casbin/v2"
-	spanneradapter "github.com/flowerinthenight/casbin-spanner-adapter"
+	spanneradapter "github.com/flowerinthenight/casbin-spanner-adapter/v2"
 )
 
 var (
